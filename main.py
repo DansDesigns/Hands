@@ -3639,7 +3639,7 @@ def save_gesture_settings(values: dict) -> None:
         "# Settings panel changes are saved here automatically; restart to apply manual edits.",
         "#",
         "# ACTIVE GESTURES — no depth calibration or forward-push activation is used.",
-        "# POINTER/TPI: saved palm-relative calibration point when calibrated; otherwise thumb/index fingertip midpoint.",
+        "# POINTER/TPI: saved palm-relative calibration point when calibrated; otherwise the fixed thumb/index webbing point.",
         "# QUICK CLICK: quick fist/grip -> open OR quick thumb/index pinch -> release clicks at the starting TPI point.",
         "# LEFT MODIFIER: hold LEFT fist; RIGHT pinch holds the native RIGHT mouse button until release (OS), RIGHT grip drags a window. Virtual desktop keeps the contextual pinch action.",
         "# Modifier gestures suppress the regular Pinch Menu timer; open RIGHT pinch or LEFT fist to release the right-button hold.",
@@ -16212,8 +16212,9 @@ class SpatialDesktop(QWidget):
     def _scale_hand_tli_point(self, cursor, points=None, side=None):
         """Transform the TPI with the same palm pivot and scale as the fingers.
 
-        The TPI anchor remains the palm-relative thumb/index midpoint when calibrated,
-        or their live midpoint otherwise. Each hand uses only its own screen mesh.
+        The TPI anchor remains palm-relative when calibrated, or at the fixed
+        thumb/index webbing point otherwise. It does not follow fingertip articulation.
+        Each hand uses only its own screen mesh.
         The bottom calibration row is inset at 92% of screen height, so the calibrated
         mesh's final segment is expanded to reach the physical bottom edge.
         Gesture recognition itself continues to use original camera landmarks.
@@ -19166,8 +19167,9 @@ class SpatialDesktop(QWidget):
                 window.set_phase("Hand not detected — show the hand and pinch on the highlighted target", 0)
                 window.set_hand_overlay([], [])
 
-        # Pointer and TLI share the same palm-anchored transform as the hand:
-        # a calibrated local point when available, otherwise the scaled index tip.
+        # Pointer and TPI share the same palm-anchored transform as the hand:
+        # a calibrated local point when available, otherwise the fixed thumb/index
+        # webbing point. Fingertip movement must not move the interaction anchor.
         for side, (landmarks, _score) in hands_by_side.items():
             self.hand_positions[side] = [(float(lm.x), float(lm.y), float(lm.z)) for lm in landmarks]
             was_missing = self.hand_missing_since.get(side)
