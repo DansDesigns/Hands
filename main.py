@@ -3317,12 +3317,10 @@ def _repair_linux_appimage_shortcut(appimage, app_root):
             if icon:
                 pattern = r'(?m)^Icon\s*=.*$'
                 if _re.search(pattern, section):
-                    # Leave stable themed icons alone; replace temporary mount
-                    # references since those become invalid after exit.
-                    icon_line = _re.search(pattern, section).group(0)
-                    if any(x in icon_line for x in ('/.mount_', '/tmp/', '/var/tmp/')):
-                        section = _re.sub(pattern, lambda _m: f'Icon={icon}', section,
-                                          count=1)
+                    # Always use the persistent copy: themed names such as
+                    # "freehand" are not necessarily installed on the host.
+                    section = _re.sub(pattern, lambda _m: f'Icon={icon}', section,
+                                      count=1)
                 else:
                     section += f'Icon={icon}\n'
             content = existing[:start] + section + existing[end:]
