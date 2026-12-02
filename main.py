@@ -3004,9 +3004,9 @@ class _MacTouchGestureFallback:
 
 
 def _freehand_linux_panel_band_point(point, bounds, top_band=64, bottom_band=64):
-    """Is a physical X11 point inside a top/bottom panel interaction strip?
+    """Is a screen-coordinate point inside a top/bottom panel interaction strip?
 
-    Bounds are X11 *root* pixels, not Qtile's reserved work area. Returning a
+    The point and bounds must use the same coordinate system. Returning a
     separate answer (rather than shortening the touch screen) ensures normal
     Linux application content continues to use native two-finger multitouch.
     """
@@ -13602,6 +13602,34 @@ class SpatialDesktop(QWidget):
         except Exception:
             return None
 
+    def _linux_logical_screen_scale(self, screen, geometry, context):
+        """Return the conversion from Qt screen coordinates to X11 root pixels.
+
+        On a single-monitor X11 session, the screen width is not reduced by Qtile
+        panel struts, while the height can be. Deriving the scale from the unchanged
+        horizontal extent is therefore more reliable than devicePixelRatio(), which
+        can differ from the scale Qt actually applies to QScreen geometry. Multi-screen
+        layouts retain Qt's reported DPR because the X11 root can span several outputs.
+        """
+        try:
+            screens = QApplication.screens()
+            if len(screens) == 1:
+                native_width = int(context.get("width", 0))
+                logical_width = int(geometry.width())
+                if native_width > 0 and logical_width > 0:
+                    measured = native_width / float(logical_width)
+                    if math.isfinite(measured) and 0.5 <= measured <= 4.0:
+                        return measured
+        except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+            pass
+        try:
+            scale = float(screen.devicePixelRatio())
+            if math.isfinite(scale) and scale > 0.0:
+                return scale
+        except (AttributeError, TypeError, ValueError):
+            pass
+        return 1.0
+
     def _interaction_screen_geometry(self):
         """Use the X11 root-screen rectangle when Qt reports only the work area.
 
@@ -13638,11 +13666,119 @@ class SpatialDesktop(QWidget):
         except Exception:
             pass
         qt_bounds = (qt_rect.x(), qt_rect.y(), qt_rect.width(), qt_rect.height())
-        resolved, native_compatible = resolve_fullscreen_bounds(
-            qt_bounds, (context["width"], context["height"]),
-            max_reserved_pixels=max(200, int(context["height"] * 0.30)))
+        # QScreen geometry and hand positions use Qt's logical screen pixels, while
+        # XDisplayWidth/Height report the X11 root in native pixels. At a scaled
+        # display those values differ by devicePixelRatio. Resolve a Qtile work-area
+        # truncation in Qt coordinates first, so the hand and overlay can reach the
+        # bottom bar without mixing logical and native pixel dimensions.
+        device_scale = self._linux_logical_screen_scale(screen, qt_rect, context)
+        logical_root_size = (
+            max(1, int(round(context["width"] / device_scale))),
+            max(1, int(round(context["height"] / device_scale))),
+        )
+        max_reserved = max(200, int(logical_root_size[1] * 0.30))
+
+        # On a single X11 screen, Qtile's QScreen geometry can be shortened to
+        # the EWMH work area even though XDisplayHeight still reports the full
+        # root window. Do not send this straightforward case through the generic
+        # resolver: a conservative resolver rejection would silently put the
+        # TPI clamp, calibration and overlay back at the work-area boundary.
+        # The horizontal extent is unaffected by top/bottom bar struts, so it
+        # gives us the Qt-logical-to-X11 scale; apply that same scale to height.
+        single_screen_root_recovered = False
+        try:
+            single_screen_root = (
+                len(QApplication.screens()) == 1 and
+                abs(qt_rect.x()) <= 2 and
+                context["width"] > 0 and context["height"] > 0 and
+                qt_rect.width() > 0 and qt_rect.height() > 0
+            )
+        except Exception:
+            single_screen_root = False
+        if single_screen_root:
+            logical_width, logical_height = logical_root_size
+            width_tolerance = max(4, round(logical_width * 0.01))
+            top_offset = max(0, int(qt_rect.y()))
+            missing_height = logical_height - (top_offset + qt_rect.height())
+            reserved_vertical = top_offset + missing_height
+            if (abs(logical_width - qt_rect.width()) <= width_tolerance and
+                    top_offset <= max_reserved and
+                    0 <= missing_height <= max_reserved and
+                    reserved_vertical <= max_reserved):
+                resolved = (0, 0, logical_width, logical_height)
+                logical_bounds_recovered = True
+                single_screen_root_recovered = True
+            else:
+                resolved, logical_bounds_recovered = resolve_fullscreen_bounds(
+                    qt_bounds, logical_root_size, max_reserved_pixels=max_reserved)
+        else:
+            resolved, logical_bounds_recovered = resolve_fullscreen_bounds(
+                qt_bounds, logical_root_size, max_reserved_pixels=max_reserved)
+
+        if single_screen_root_recovered and missing_height > 0:
+            recovery_key = (qt_rect.width(), qt_rect.height(),
+                            resolved[2], resolved[3],
+                            context["width"], context["height"])
+            if getattr(self, "_linux_screen_bounds_recovery_log_key", None) != recovery_key:
+                print(
+                    "Freehand: restored Qtile screen bounds from X11 root "
+                    f"({qt_rect.width()}x{qt_rect.height()} -> "
+                    f"{resolved[2]}x{resolved[3]} logical pixels; "
+                    f"X11 root {context['width']}x{context['height']}).",
+                    flush=True,
+                )
+                self._linux_screen_bounds_recovery_log_key = recovery_key
+
+        if logical_bounds_recovered:
+            # A raw XWarpPointer call is safe only when Qt and X11 coordinates
+            # are actually the same units. In scaled mode keep QCursor's Qt-aware
+            # mapping, even though the logical fullscreen bounds were recovered.
+            width_tolerance = max(4, round(resolved[2] * 0.01))
+            height_tolerance = max(4, round(resolved[3] * 0.01))
+            native_compatible = (
+                abs(context["width"] - resolved[2]) <= width_tolerance and
+                abs(context["height"] - resolved[3]) <= height_tolerance
+            )
+        else:
+            # Preserve the original same-unit recovery path for unscaled X11
+            # sessions and its conservative multi-monitor/high-DPI safeguards.
+            resolved, native_compatible = resolve_fullscreen_bounds(
+                qt_bounds, (context["width"], context["height"]),
+                max_reserved_pixels=max(200, int(context["height"] * 0.30)))
         self._linux_native_pointer_warp_compatible = bool(native_compatible)
         result = QRect(*resolved)
+
+        # Record the real geometry decision once per change. If a future Qtile,
+        # X11 or scaling configuration falls outside the single-screen recovery
+        # assumptions, this line makes the rejected geometry visible rather than
+        # silently leaving the TPI at the work-area edge.
+        try:
+            available_rect = screen.availableGeometry()
+            screen_count = len(QApplication.screens())
+            dpr = float(screen.devicePixelRatio())
+            diagnostic_key = (
+                screen_count, qt_rect.x(), qt_rect.y(), qt_rect.width(), qt_rect.height(),
+                available_rect.x(), available_rect.y(),
+                available_rect.width(), available_rect.height(),
+                context["width"], context["height"],
+                result.x(), result.y(), result.width(), result.height(), round(dpr, 3),
+            )
+            if getattr(self, "_linux_screen_geometry_diagnostic_key", None) != diagnostic_key:
+                print(
+                    "Freehand Linux screen geometry: "
+                    f"QScreen={qt_rect.x()},{qt_rect.y()} {qt_rect.width()}x{qt_rect.height()}; "
+                    f"available={available_rect.x()},{available_rect.y()} "
+                    f"{available_rect.width()}x{available_rect.height()}; "
+                    f"X11-root={context['width']}x{context['height']}; "
+                    f"screens={screen_count}; DPR={dpr:.3f}; "
+                    f"TPI-bounds={result.x()},{result.y()} "
+                    f"{result.width()}x{result.height()}",
+                    flush=True,
+                )
+                self._linux_screen_geometry_diagnostic_key = diagnostic_key
+        except Exception:
+            pass
+
         self._linux_screen_geometry_cache = (now, QRect(qt_rect), QRect(result))
         return result
 
@@ -13690,7 +13826,7 @@ class SpatialDesktop(QWidget):
         print('Freehand Linux:', self.status, flush=True)
 
     def _linux_qtile_panel_point(self, global_point):
-        """Detect top/bottom Qtile bar targets in physical X11 coordinates.
+        """Detect top/bottom Qtile bar targets in the hand's screen coordinates.
 
         Qtile bars consume pointer enter/move and X11 button events, not merely
         synthetic touchscreen contacts. Keep native multitouch everywhere else.
@@ -13705,12 +13841,16 @@ class SpatialDesktop(QWidget):
             return False
         if global_point is None:
             return False
-        context = self._linux_x11_screen_context()
-        if context is None:
+        if self._linux_x11_screen_context() is None:
             return False
-        # The root display is independent of Qtile's work-area exclusion. Don't
-        # use QWidget.height(), QScreen.availableGeometry(), or TPI scale here.
-        bounds = (0, 0, context["width"], context["height"])
+        # global_point comes from _virtual_point_to_global(), so it is expressed
+        # in Qt's global coordinate system. Compare it with the same Qt screen
+        # rectangle used to map the hand; raw X11 root pixels can be larger under
+        # device scaling, which leaves the bottom-bar test beyond the hand's range.
+        geometry = self._interaction_screen_geometry()
+        if geometry is None:
+            return False
+        bounds = (geometry.x(), geometry.y(), geometry.width(), geometry.height())
         xy = ((global_point.x(), global_point.y())
               if hasattr(global_point, "x") else global_point)
         return _freehand_linux_panel_band_point(xy, bounds)
@@ -14655,6 +14795,10 @@ class SpatialDesktop(QWidget):
             self.tli_calibration_wait_release[tracked_side] = False
             self.tli_calibration_samples[tracked_side] = []
             self.tpi_calibration_draft_points[tracked_side] = []
+        self._tli_calibration_restore_glass_menu = bool(
+            getattr(self, "menu_open", False) and getattr(self, "hub_visible", False))
+        if self._tli_calibration_restore_glass_menu:
+            self._set_menu_open(False, reset_settings=False, play_toggle_sound=False)
         self.tli_calibration_active_side = side
         self.tli_calibration_pending[side] = True
         self.tli_calibration_wait_release[side] = True
@@ -14933,6 +15077,11 @@ class SpatialDesktop(QWidget):
         for tracked_side in ("left", "right"):
             self.action_stop_wait_open[tracked_side] = True
             self.action_stop_open_since[tracked_side] = None
+        restore_glass_menu = bool(getattr(
+            self, "_tli_calibration_restore_glass_menu", False))
+        self._tli_calibration_restore_glass_menu = False
+        if restore_glass_menu:
+            self._set_menu_open(True, play_toggle_sound=False)
         if announce:
             self.status = "TPI calibration cancelled"
         self.update()
@@ -15101,9 +15250,9 @@ class SpatialDesktop(QWidget):
 
         tx, ty = xy(landmarks[4])
         ix, iy = xy(landmarks[8])
-        # Without a stored palm-relative calibration use the index fingertip.
-        # The thumb's motion during pinch formation must not drag the TPI down.
-        return ix, iy
+        # Keep the uncalibrated TPI at the midpoint between thumb and index tips.
+        # A saved palm-relative calibration, when present, still takes precedence.
+        return (tx + ix) * 0.5, (ty + iy) * 0.5
 
     def interactive_point(self, x, y):
         """Map the calibrated camera area to the physical screen and clamp it there."""
@@ -16063,9 +16212,10 @@ class SpatialDesktop(QWidget):
     def _scale_hand_tli_point(self, cursor, points=None, side=None):
         """Transform the TPI with the same palm pivot and scale as the fingers.
 
-        Without a stored palm-relative calibration the input is the real index
-        tip. Its articulation is now scaled *like the visible finger* instead
-        of being restored to 100% screen movement and dragging the whole hand.
+        The TPI anchor remains the palm-relative thumb/index midpoint when calibrated,
+        or their live midpoint otherwise. Each hand uses only its own screen mesh.
+        The bottom calibration row is inset at 92% of screen height, so the calibrated
+        mesh's final segment is expanded to reach the physical bottom edge.
         Gesture recognition itself continues to use original camera landmarks.
         """
         if cursor is None:
@@ -16077,22 +16227,63 @@ class SpatialDesktop(QWidget):
         origin, visual_scale = self._hand_visual_transform(points, side)
         x, y = scale_hand_point((cursor.x(), cursor.y()),
                                 (origin.x(), origin.y()), visual_scale)
-        # Clamp to the physical screen, not the Qtile work area. On Linux the reserved
-        # top/bottom bars are outside availableGeometry(), but are still valid targets.
+
+        # Use the full physical screen, including Qtile's reserved panel strips.
         geometry = self._interaction_screen_geometry()
         width = geometry.width() if geometry is not None else self.width()
         height = geometry.height() if geometry is not None else self.height()
+        width = max(1, int(width))
+        height = max(1, int(height))
         clamped = QPointF(min(max(0.0, x), max(1.0, width-1.0)),
                           min(max(0.0, y), max(1.0, height-1.0)))
-        # While recalibrating this hand, deliberately expose its uncorrected TLI so the
-        # new mesh is sampled against raw positions, not its previous correction grid.
-        if (side in ("left", "right") and
+        result = QPointF(clamped)
+
+        # Screen calibration is per-hand. Never let calibrating the left hand silently
+        # replace the right hand's mapping (or vice versa).
+        calibration = None
+        if side in ("left", "right"):
+            calibrations = getattr(self, "tpi_screen_calibrations", {})
+            if isinstance(calibrations, dict):
+                calibration = calibrations.get(side)
+
+        if (calibration is not None and
                 getattr(self, "tli_calibration_active_side", None) != side):
-            calibration = getattr(self, "tpi_screen_calibrations", {}).get(side)
             corrected = map_tpi_screen_point(clamped, calibration, width, height)
             if corrected is not None:
-                return QPointF(float(corrected[0]), float(corrected[1]))
-        return clamped
+                result = QPointF(float(corrected[0]), float(corrected[1]))
+
+                # The nine calibration targets are deliberately inset: the bottom
+                # row is at TARGET_FRACTIONS[6].y (92%), not at the screen edge.
+                # A mesh built from samples near the bottom can therefore map the
+                # physical input edge to only ~95-97% output height. Expand only the
+                # final calibrated segment, preserving all nine sampled targets while
+                # making raw input at the physical edge land at the physical edge.
+                try:
+                    bottom_fraction = float(TPI_CALIBRATION_TARGET_FRACTIONS[6][1])
+                    bottom_target_y = bottom_fraction * float(height - 1)
+                    edge_point = map_tpi_screen_point(
+                        QPointF(clamped.x(), float(height - 1)),
+                        calibration, width, height)
+                    if edge_point is not None:
+                        mapped_edge_y = float(edge_point[1])
+                        current_y = float(result.y())
+                        available_span = mapped_edge_y - bottom_target_y
+                        if (available_span > 1.0 and
+                                current_y > bottom_target_y):
+                            progress = (current_y - bottom_target_y) / available_span
+                            progress = min(1.0, max(0.0, progress))
+                            result.setY(
+                                bottom_target_y +
+                                progress * (float(height - 1) - bottom_target_y)
+                            )
+                except (AttributeError, TypeError, ValueError, IndexError):
+                    pass
+
+        # Keep the visible TPI and the injected interaction point inside the same
+        # physical screen rectangle.
+        return QPointF(min(max(0.0, result.x()), width - 1.0),
+                       min(max(0.0, result.y()), height - 1.0))
+
 
     def _visual_tli_position(self, side, cursor, points=None):
         """Return the already-transformed TPI; only slider reticles override its position."""
@@ -18053,46 +18244,64 @@ class SpatialDesktop(QWidget):
             self.setGeometry(screen_rect)
 
         context = self._linux_x11_screen_context()
-        if context is not None and getattr(self, "_linux_native_pointer_warp_compatible", False):
-            x11, display = context["lib"], context["display"]
-            hwnd = ctypes.c_ulong(int(self.winId()))
-            native_needs_resize = qt_needs_resize
-            try:
-                x11.XGetGeometry.argtypes = [
-                    ctypes.c_void_p, ctypes.c_ulong,
-                    ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
-                    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint),
-                    ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
-                    ctypes.POINTER(ctypes.c_uint),
-                ]
-                x11.XGetGeometry.restype = ctypes.c_int
-                root = ctypes.c_ulong(0)
-                x, y = ctypes.c_int(), ctypes.c_int()
-                width, height = ctypes.c_uint(), ctypes.c_uint()
-                border, depth = ctypes.c_uint(), ctypes.c_uint()
-                if x11.XGetGeometry(display, hwnd, ctypes.byref(root), ctypes.byref(x),
-                                    ctypes.byref(y), ctypes.byref(width), ctypes.byref(height),
-                                    ctypes.byref(border), ctypes.byref(depth)):
-                    native_needs_resize |= (
-                        x.value != screen_rect.x() or y.value != screen_rect.y() or
-                        width.value != screen_rect.width() or height.value != screen_rect.height())
-            except (OSError, AttributeError, TypeError, ValueError):
-                # Qt geometry was already restored if necessary.
-                pass
-            if native_needs_resize:
+        if context is not None:
+            # Pointer-warp compatibility and native window sizing are separate
+            # concerns. On scaled X11 desktops Qt uses logical coordinates while
+            # XMoveResizeWindow requires the root's native pixel dimensions. The
+            # old compatibility gate skipped the native resize in that case, which
+            # could leave the paint surface ending at Qtile's bottom-bar boundary.
+            root_width = int(context.get("width", 0))
+            root_height = int(context.get("height", 0))
+            device_scale = self._linux_logical_screen_scale(screen, screen_rect, context)
+            expected_width = int(round(screen_rect.width() * device_scale))
+            expected_height = int(round(screen_rect.height() * device_scale))
+            width_tolerance = max(4, round(max(1, root_width) * 0.01))
+            height_tolerance = max(4, round(max(1, root_height) * 0.01))
+            native_screen_matches = (
+                abs(screen_rect.x()) <= 2 and abs(screen_rect.y()) <= 2 and
+                root_width > 0 and root_height > 0 and
+                abs(root_width - expected_width) <= width_tolerance and
+                abs(root_height - expected_height) <= height_tolerance
+            )
+            if native_screen_matches:
+                x11, display = context["lib"], context["display"]
+                hwnd = ctypes.c_ulong(int(self.winId()))
+                native_needs_resize = qt_needs_resize
                 try:
-                    x11.XMoveResizeWindow.argtypes = [
-                        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
-                        ctypes.c_uint, ctypes.c_uint,
+                    x11.XGetGeometry.argtypes = [
+                        ctypes.c_void_p, ctypes.c_ulong,
+                        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint),
+                        ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+                        ctypes.POINTER(ctypes.c_uint),
                     ]
-                    x11.XMoveResizeWindow.restype = ctypes.c_int
-                    x11.XMoveResizeWindow(
-                        display, hwnd, ctypes.c_int(screen_rect.x()),
-                        ctypes.c_int(screen_rect.y()), ctypes.c_uint(screen_rect.width()),
-                        ctypes.c_uint(screen_rect.height()))
-                    x11.XFlush(display)
+                    x11.XGetGeometry.restype = ctypes.c_int
+                    root = ctypes.c_ulong(0)
+                    x, y = ctypes.c_int(), ctypes.c_int()
+                    width, height = ctypes.c_uint(), ctypes.c_uint()
+                    border, depth = ctypes.c_uint(), ctypes.c_uint()
+                    if x11.XGetGeometry(display, hwnd, ctypes.byref(root), ctypes.byref(x),
+                                        ctypes.byref(y), ctypes.byref(width), ctypes.byref(height),
+                                        ctypes.byref(border), ctypes.byref(depth)):
+                        native_needs_resize |= (
+                            x.value != 0 or y.value != 0 or
+                            width.value != root_width or height.value != root_height)
                 except (OSError, AttributeError, TypeError, ValueError):
+                    # Qt geometry was already restored if necessary.
                     pass
+                if native_needs_resize:
+                    try:
+                        x11.XMoveResizeWindow.argtypes = [
+                            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                            ctypes.c_uint, ctypes.c_uint,
+                        ]
+                        x11.XMoveResizeWindow.restype = ctypes.c_int
+                        x11.XMoveResizeWindow(
+                            display, hwnd, ctypes.c_int(0), ctypes.c_int(0),
+                            ctypes.c_uint(root_width), ctypes.c_uint(root_height))
+                        x11.XFlush(display)
+                    except (OSError, AttributeError, TypeError, ValueError):
+                        pass
         # uinput's axes remain 0..65535; only the current global screen bounds
         # need to follow physical display geometry when panels/rotation change.
         injector = getattr(self, '_native_touch', None)
