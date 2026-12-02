@@ -5,3 +5,4 @@ opencv-contrib-python>=4.10
 mediapipe>=0.10.20
 numpy>=1.26
 pyautogui>=0.9.54
+moderngl>=5.8
