@@ -1,5 +1,5 @@
 # Freehand — Spatial Computing
-![Freehand](https://github.com/DansDesigns/OSM-Phone/blob/main/OS%20Concepts/Alternix_Preview.png)
+![Freehand](https://github.com/DansDesigns/Hands/blob/main/Freehand_logo.png)
 
 
 Freehand is an open-source, camera-based **hand interaction** application for Windows and Linux.
